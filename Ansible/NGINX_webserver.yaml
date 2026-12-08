@@ -1,0 +1,175 @@
+  - name: Generate private TLS certificate with SANs for Nginx
+    hosts: Prod
+    remote_user: root
+    become: true
+
+  
+  
+    tasks:
+    - name: Install nginx and required packages
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - ufw
+          - python3-cryptography
+        state: present
+        update_cache: true
+
+    - name: Create CA key (RSA, 4096 bits)
+      community.crypto.openssl_privatekey:
+         path: /home/pramod/certificate.key
+         size: 4096
+
+    - name: Create  self-signed CA certificate
+      community.crypto.x509_certificate:
+         path: /home/pramod/certificate.cert
+         privatekey_path: /home/pramod/certificate.key
+         provider: selfsigned
+    
+
+    - name: Generate a seperate NGINX Private key
+      community.crypto.openssl_privatekey:
+         path: /etc/ssl/private/nginx-server.key
+         size: 2048
+     
+    - name : Create directories for CSR and certificates
+      ansible.builtin.file:
+
+         path: /etc/ssl/csr
+         state: directory
+         mode: "0755"
+
+   
+      
+    - name: Create certificate signing request (CSR) for  certificate
+      community.crypto.openssl_csr:
+        path: /etc/ssl/csr/ansible.csr
+        privatekey_path: /etc/ssl/private/nginx-server.key
+        common_name: "{{ansible_host}}"
+        country_name: IN
+        organization_name: GTS
+        email_address: rami@ansible.com
+        subject_alt_name:
+          - "IP:{{ ansible_host }}"
+
+
+    - name: Create Signed NGINX Private certificate from CSR
+      community.crypto.x509_certificate:
+         path: /etc/ssl/certs/nginx.crt
+         csr_path: /etc/ssl/csr/ansible.csr
+         provider: ownca
+         ownca_path: /home/pramod/certificate.cert
+         ownca_privatekey_path: /home/pramod/certificate.key
+   
+
+
+    - name: Get private key information
+      community.crypto.openssl_privatekey_info:
+         path: /etc/ssl/private/nginx-server.key
+      register: result_privatekey
+
+    - name: Get private certificate information
+      community.crypto.x509_certificate_info:
+         path: /etc/ssl/certs/nginx.crt
+         valid_at:
+           in_30_days: "+30d"
+      register: result_certificate
+
+    - name: Verifies that the CSR signature is valid; module will fail if not
+      community.crypto.openssl_csr_info:
+         path: /etc/ssl/csr/ansible.csr
+      register: result_csr
+
+    - name: Check conditions on certificate, CSR, and private key
+      ansible.builtin.assert:
+       that:
+        - result_certificate.public_key == result_privatekey.public_key
+        - result_csr.public_key == result_privatekey.public_key
+        - result_certificate.subject == result_csr.subject
+        - not result_certificate.expired
+        - result_certificate.valid_at.in_30_days
+        - result_certificate.serial_number is defined
+        - result_certificate.signature_algorithm is defined
+
+       fail_msg: "Certificate, CSR, and private key do not match or are invalid."
+       success_msg: "Certificate, CSR, and private key match and are valid."  
+
+    - name: Create HTML file directly
+      ansible.builtin.copy:
+       dest: /var/www/html/index.html
+       mode: '0644'
+       content: |
+        <!DOCTYPE html>
+         <html>
+        <head><title>Welcome</title></head>
+        <body>
+        <h1>Deployed with Ansible</h1>
+        </body>
+        </html>
+
+    - name: Create NGINX configuration file
+      ansible.builtin.copy:
+       dest: /etc/nginx/sites-available/default
+       mode: '0644'
+       content: |
+          server {
+              listen 443 ssl;
+              server_name {{ ansible_host }};
+              ssl_certificate /etc/ssl/certs/nginx.crt;
+              ssl_certificate_key /etc/ssl/private/nginx-server.key;
+              location / {
+                  root /var/www/html;
+                  index index.html;
+              }
+          }
+      notify: Reload nginx
+
+    - name: Enable NGINX site configuration
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/default
+        dest: /etc/nginx/sites-enabled/default
+        owner: www-data
+        group: www-data
+        state: link
+      notify: Reload nginx
+
+
+    - name: Verify Ngnix service is running
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  
+    - name: Allow ssh, http, https
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: 
+         - "22"
+         - "80" 
+         - "443"
+           
+    - name: Enable ufw firewall
+      ansible.builtin.ufw:
+        state: enabled  
+      
+
+    - name: to the https site using curl command
+      ansible.builtin.command:
+        cmd: "curl -k https://{{ansible_host}}"
+      register: result_curl
+      changed_when: false
+
+  
+    - name: Display the result of the curl command
+      ansible.builtin.debug:
+        msg: "{{ result_curl.stdout }}"
+
+    handlers:
+      - name: Reload nginx
+        ansible.builtin.service:
+          name: nginx
+          state: reloaded
+  
